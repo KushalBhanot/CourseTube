@@ -9,6 +9,8 @@ interface VideoItem {
   duration: number;
 }
 
+const CACHE_TTL_HOURS = 24;
+
 function parseDuration(iso: string): number {
   const match = iso.match(/PT(\d+H)?(\d+M)?(\d+S)?/);
   if (!match) return 0;
@@ -33,10 +35,25 @@ async function fetchDurationsForBatch(
   return map;
 }
 
+async function fetchPlaylistTitle(
+  playlistId: string,
+  apiKey: string,
+): Promise<string> {
+  try {
+    const res = await fetch(
+      `https://www.googleapis.com/youtube/v3/playlists?part=snippet&id=${playlistId}&key=${apiKey}`,
+    );
+    const data = await res.json();
+    return data.items?.[0]?.snippet?.title ?? 'Untitled Playlist';
+  } catch {
+    return 'Untitled Playlist';
+  }
+}
+
 async function fetchFromYouTube(
   playlistId: string,
   apiKey: string,
-): Promise<VideoItem[]> {
+): Promise<{ videos: VideoItem[]; title: string }> {
   const allVideos: Omit<VideoItem, 'duration'>[] = [];
   let nextPageToken = '';
 
@@ -55,22 +72,30 @@ async function fetchFromYouTube(
     nextPageToken = data.nextPageToken ?? '';
   } while (nextPageToken);
 
-  // Fetch durations in batches of 50
-  const durationMap: Record<string, number> = {};
-  for (let i = 0; i < allVideos.length; i += 50) {
-    const batch = allVideos.slice(i, i + 50).map((v) => v.videoId);
-    const batchMap = await fetchDurationsForBatch(batch, apiKey);
-    Object.assign(durationMap, batchMap);
-  }
+  // Fetch durations + playlist title in parallel
+  const [durationMap, title] = await Promise.all([
+    (async () => {
+      const map: Record<string, number> = {};
+      for (let i = 0; i < allVideos.length; i += 50) {
+        const batch = allVideos.slice(i, i + 50).map((v) => v.videoId);
+        Object.assign(map, await fetchDurationsForBatch(batch, apiKey));
+      }
+      return map;
+    })(),
+    fetchPlaylistTitle(playlistId, apiKey),
+  ]);
 
-  return allVideos.map((v) => ({
-    ...v,
-    duration: durationMap[v.videoId] ?? 0,
-  }));
+  return {
+    videos: allVideos.map((v) => ({
+      ...v,
+      duration: durationMap[v.videoId] ?? 0,
+    })),
+    title,
+  };
 }
 
 export async function POST(req: NextRequest) {
-  const { playlistId, playlistTitle } = await req.json();
+  const { playlistId } = await req.json();
   const API_KEY = process.env.YOUTUBE_API_KEY!;
 
   const supabase = await createServerSupabaseClient();
@@ -79,34 +104,45 @@ export async function POST(req: NextRequest) {
   } = await supabase.auth.getUser();
 
   try {
-    // If user is logged in, check cache first
     if (user) {
       const { data: cached } = await supabase
         .from('playlists')
         .select(
-          'id, videos(id, yt_video_id, title, duration, thumbnail, position)',
+          'id, updated_at, created_at, videos(id, yt_video_id, title, duration, thumbnail, position)',
         )
         .eq('user_id', user.id)
         .eq('yt_playlist_id', playlistId)
         .single();
 
       if (cached?.videos?.length) {
-        const videos = (cached.videos as any[])
-          .sort((a, b) => a.position - b.position)
-          .map((v) => ({
-            videoId: v.yt_video_id,
-            title: v.title,
-            duration: v.duration,
-            thumbnail: v.thumbnail,
-          }));
-        return NextResponse.json({ videos, playlistDbId: cached.id });
+        // Use updated_at if present, fall back to created_at for rows that
+        // predate the migration adding that column.
+        const timestampStr =
+          (cached as any).updated_at ?? (cached as any).created_at;
+        const ageHours = timestampStr
+          ? (Date.now() - new Date(timestampStr).getTime()) / (1000 * 60 * 60)
+          : Infinity; // no timestamp → treat as stale
+
+        if (ageHours < CACHE_TTL_HOURS) {
+          const videos = (cached.videos as any[])
+            .sort((a, b) => a.position - b.position)
+            .map((v) => ({
+              videoId: v.yt_video_id,
+              title: v.title,
+              duration: v.duration,
+              thumbnail: v.thumbnail,
+            }));
+          return NextResponse.json({ videos, playlistDbId: cached.id });
+        }
+        // Cache is stale — fall through to re-fetch
       }
     }
 
-    // Fetch fresh from YouTube
-    const videos = await fetchFromYouTube(playlistId, API_KEY);
+    const { videos, title: playlistTitle } = await fetchFromYouTube(
+      playlistId,
+      API_KEY,
+    );
 
-    // Cache in Supabase if user is logged in
     let playlistDbId: string | null = null;
     if (user) {
       const { data: playlist, error: playlistError } = await supabase
@@ -115,7 +151,7 @@ export async function POST(req: NextRequest) {
           {
             user_id: user.id,
             yt_playlist_id: playlistId,
-            title: playlistTitle ?? 'Untitled Playlist',
+            title: playlistTitle,
             video_count: videos.length,
           },
           { onConflict: 'user_id,yt_playlist_id' },
@@ -123,10 +159,13 @@ export async function POST(req: NextRequest) {
         .select('id')
         .single();
 
+      if (playlistError) {
+        console.error('Playlist upsert error:', playlistError);
+      }
+
       if (!playlistError && playlist) {
         playlistDbId = playlist.id;
 
-        // Insert videos
         const videoRows = videos.map((v, i) => ({
           playlist_id: playlist.id,
           yt_video_id: v.videoId,
@@ -136,9 +175,19 @@ export async function POST(req: NextRequest) {
           position: i,
         }));
 
-        await supabase
-          .from('videos')
-          .upsert(videoRows, { onConflict: 'playlist_id,yt_video_id' } as any);
+        // Insert videos in batches of 50 to stay within Supabase limits
+        for (let i = 0; i < videoRows.length; i += 50) {
+          const batch = videoRows.slice(i, i + 50);
+          const { error: videoError } = await supabase
+            .from('videos')
+            .upsert(batch, { onConflict: 'playlist_id,yt_video_id' } as any);
+
+          if (videoError) {
+            // Log but don't fail the whole request — the user still gets their
+            // videos, they just won't be cached for next time.
+            console.error(`Video upsert error (batch ${i / 50}):`, videoError);
+          }
+        }
       }
     }
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { User } from '@supabase/supabase-js';
 
 import { Video, Schedule, ScheduleOptions } from '@/lib/types';
@@ -8,9 +8,10 @@ import { generateSchedule, formatMinutes } from '@/lib/generateSchedule';
 import AuthModal from '@/components/AuthModal';
 import { createClient } from '@/lib/supabase-browser';
 
-export default function Home() {
-  const supabase = createClient();
+// Stable module-level client — never recreated on re-render (#8, #9)
+const supabase = createClient();
 
+export default function Home() {
   // Auth
   const [user, setUser] = useState<User | null>(null);
   const [showAuthModal, setShowAuthModal] = useState(false);
@@ -35,8 +36,17 @@ export default function Home() {
   >({});
   const [expandedDays, setExpandedDays] = useState<Record<number, boolean>>({});
 
-  // Map: yt_video_id -> db uuid (populated after schedule generation for logged-in users)
-  const [videoDbIdMap, setVideoDbIdMap] = useState<Record<string, string>>({});
+  // Loading state for saved progress (#10)
+  const [progressLoading, setProgressLoading] = useState(false);
+
+  // Stable ref for the yt_video_id -> db uuid map (#5)
+  const videoDbIdMapRef = useRef<Record<string, string>>({});
+
+  // Deduplication guard: tracks which playlistDbId we last kicked off a
+  // progress load for. Prevents the effect from firing duplicate network
+  // requests when both `user` and `playlistDbId` settle in the same cycle,
+  // or when React StrictMode double-invokes effects in development.
+  const loadedForRef = useRef<string | null>(null);
 
   // Derived
   const totalCompleted = Object.values(completedVideos).filter(Boolean).length;
@@ -49,14 +59,14 @@ export default function Home() {
     supabase.auth.getUser().then(({ data }) => setUser(data.user));
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      setUser(session?.user ?? null);
-    });
+    } = supabase.auth.onAuthStateChange((_event, session) =>
+      setUser(session?.user ?? null),
+    );
     return () => subscription.unsubscribe();
   }, []);
 
-  function extractPlaylistId(url: string): string | null {
-    const match = url.match(/[?&]list=([^&]+)/);
+  function extractPlaylistId(input: string): string | null {
+    const match = input.match(/[?&]list=([^&]+)/);
     return match ? match[1] : null;
   }
 
@@ -80,7 +90,8 @@ export default function Home() {
     setError(null);
     setSchedule(null);
     setCompletedVideos({});
-    setVideoDbIdMap({});
+    videoDbIdMapRef.current = {};
+    loadedForRef.current = null; // reset so progress reloads for the new playlist
 
     try {
       const res = await fetch('/api/playlist', {
@@ -107,57 +118,62 @@ export default function Home() {
       mode === 'minutesPerDay'
         ? { mode, minutesPerDay }
         : { mode, deadlineDays };
-    const generated = generateSchedule(videos, options);
-    setSchedule(generated);
+    setSchedule(generateSchedule(videos, options));
     setExpandedDays({ 1: true });
   };
 
-  // ─── Load progress + video DB ID map ──────────────────────────────────────
-  useEffect(() => {
-    if (!schedule || !user || !playlistDbId) return;
+  // ─── Load progress ────────────────────────────────────────────────────────
+  // Fetches the id map and saved progress in parallel (Promise.all), then
+  // remaps db uuids back to yt_video_ids for the UI.
+  const loadProgress = useCallback(async (dbId: string) => {
+    setProgressLoading(true);
+    try {
+      const [videosRes, progressRes] = await Promise.all([
+        supabase
+          .from('videos')
+          .select('id, yt_video_id')
+          .eq('playlist_id', dbId),
+        fetch(`/api/progress?playlistDbId=${dbId}`),
+      ]);
 
-    // Load saved progress
-    fetch(`/api/progress?playlistDbId=${playlistDbId}`)
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.progress) {
-          // progress is keyed by video DB uuid — remap to yt_video_id for UI
-          // We'll populate this after getting the videoDbIdMap
-        }
-      })
-      .catch(() => {});
+      const videoRows = videosRes.data;
+      const progressData = await progressRes.json();
 
-    // Build yt_video_id -> db uuid map
-    supabase
-      .from('videos')
-      .select('id, yt_video_id')
-      .eq('playlist_id', playlistDbId)
-      .then(({ data }) => {
-        if (!data) return;
-        const map: Record<string, string> = {};
-        data.forEach((v) => {
-          map[v.yt_video_id] = v.id;
-        });
-        setVideoDbIdMap(map);
+      if (!videoRows?.length) return;
 
-        // Now load progress, remap from db uuid -> yt_video_id
-        fetch(`/api/progress?playlistDbId=${playlistDbId}`)
-          .then((r) => r.json())
-          .then((progressData) => {
-            if (!progressData.progress) return;
-            const remapped: Record<string, boolean> = {};
-            const reverseMap = Object.fromEntries(
-              data.map((v) => [v.id, v.yt_video_id]),
-            );
-            Object.entries(progressData.progress).forEach(([dbId, val]) => {
-              const ytId = reverseMap[dbId];
-              if (ytId) remapped[ytId] = val as boolean;
-            });
-            setCompletedVideos(remapped);
-          })
-          .catch(() => {});
+      const map: Record<string, string> = {};
+      const reverseMap: Record<string, string> = {};
+      videoRows.forEach((v) => {
+        map[v.yt_video_id] = v.id;
+        reverseMap[v.id] = v.yt_video_id;
       });
-  }, [schedule, user, playlistDbId]);
+      videoDbIdMapRef.current = map;
+
+      if (!progressData.progress) return;
+
+      const remapped: Record<string, boolean> = {};
+      Object.entries(progressData.progress).forEach(([dbUuid, val]) => {
+        const ytId = reverseMap[dbUuid];
+        if (ytId) remapped[ytId] = val as boolean;
+      });
+      setCompletedVideos(remapped);
+    } catch {
+      // Non-fatal — progress just won't be pre-populated
+    } finally {
+      setProgressLoading(false);
+    }
+  }, []); // supabase is module-level; state setters are stable — no deps needed
+
+  useEffect(() => {
+    if (!user || !playlistDbId) return;
+    // Skip if we already started loading for this exact playlistDbId.
+    // This is the key guard that prevents the 3× duplicate requests:
+    // the effect can re-run when `user`, `playlistDbId`, or `loadProgress`
+    // references change, but we only ever want one fetch per playlist.
+    if (loadedForRef.current === playlistDbId) return;
+    loadedForRef.current = playlistDbId;
+    loadProgress(playlistDbId);
+  }, [user, playlistDbId, loadProgress]);
 
   // ─── Toggle complete ──────────────────────────────────────────────────────
   const toggleVideo = async (ytVideoId: string, current: boolean) => {
@@ -166,8 +182,13 @@ export default function Home() {
     const next = !current;
     setCompletedVideos((prev) => ({ ...prev, [ytVideoId]: next }));
 
-    const videoDbId = videoDbIdMap[ytVideoId];
-    if (!videoDbId) return;
+    const videoDbId = videoDbIdMapRef.current[ytVideoId];
+    if (!videoDbId) {
+      // Map not ready yet — revert and tell the user (#5)
+      setCompletedVideos((prev) => ({ ...prev, [ytVideoId]: current }));
+      setError('Progress is still loading — please try again in a moment.');
+      return;
+    }
 
     try {
       const res = await fetch('/api/progress', {
@@ -177,7 +198,9 @@ export default function Home() {
       });
       if (!res.ok) throw new Error();
     } catch {
+      // Revert and surface the error (#6)
       setCompletedVideos((prev) => ({ ...prev, [ytVideoId]: current }));
+      setError('Failed to save progress. Please check your connection.');
     }
   };
 
@@ -187,6 +210,8 @@ export default function Home() {
   const handleSignOut = async () => {
     await supabase.auth.signOut();
     setCompletedVideos({});
+    videoDbIdMapRef.current = {};
+    loadedForRef.current = null;
   };
 
   const handleReset = () => {
@@ -195,7 +220,8 @@ export default function Home() {
     setUrl('');
     setCompletedVideos({});
     setPlaylistDbId(null);
-    setVideoDbIdMap({});
+    videoDbIdMapRef.current = {};
+    loadedForRef.current = null;
   };
 
   // ─── Render ───────────────────────────────────────────────────────────────
@@ -327,7 +353,9 @@ export default function Home() {
               <div style={s.progressHeader}>
                 <span style={s.progressLabel}>Your Progress</span>
                 <span style={s.progressCount}>
-                  {totalCompleted} / {totalVideos} videos
+                  {progressLoading
+                    ? 'Loading…'
+                    : `${totalCompleted} / ${totalVideos} videos`}
                 </span>
               </div>
               <div style={s.progressTrack}>
@@ -335,7 +363,7 @@ export default function Home() {
               </div>
               <p style={s.progressMeta}>
                 {schedule.days.length} days ·{' '}
-                {formatMinutes(schedule.totalMinutes)} total
+                {formatMinutes(schedule.totalMinutes)}
                 {!user && (
                   <>
                     {' · '}
@@ -403,8 +431,12 @@ export default function Home() {
                             <input
                               type='checkbox'
                               checked={done}
+                              disabled={progressLoading}
                               onChange={() => toggleVideo(video.videoId, done)}
-                              style={s.checkbox}
+                              style={{
+                                ...s.checkbox,
+                                ...(progressLoading ? s.checkboxDisabled : {}),
+                              }}
                             />
                             <img
                               src={video.thumbnail}
@@ -651,6 +683,7 @@ const s: Record<string, React.CSSProperties> = {
     accentColor: '#ff4444',
     flexShrink: 0,
   },
+  checkboxDisabled: { cursor: 'not-allowed', opacity: 0.4 },
   thumbnail: {
     width: 72,
     height: 40,
