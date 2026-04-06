@@ -1,38 +1,77 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
+import { User } from '@supabase/supabase-js';
+
 import { Video, Schedule, ScheduleOptions } from '@/lib/types';
 import { generateSchedule, formatMinutes } from '@/lib/generateSchedule';
+import AuthModal from '@/components/AuthModal';
+import { createClient } from '@/lib/supabase-browser';
 
 export default function Home() {
+  const supabase = createClient();
+
+  // Auth
+  const [user, setUser] = useState<User | null>(null);
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authMessage, setAuthMessage] = useState<string | undefined>();
+
+  // Playlist
   const [url, setUrl] = useState('');
   const [videos, setVideos] = useState<Video[]>([]);
-  const [schedule, setSchedule] = useState<Schedule | null>(null);
-  const [completedVideos, setCompletedVideos] = useState<
-    Record<string, boolean>
-  >({});
+  const [playlistDbId, setPlaylistDbId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [expandedDays, setExpandedDays] = useState<Record<number, boolean>>({});
 
-  // Schedule options state
+  // Schedule
+  const [schedule, setSchedule] = useState<Schedule | null>(null);
   const [mode, setMode] = useState<ScheduleOptions['mode']>('minutesPerDay');
   const [minutesPerDay, setMinutesPerDay] = useState(45);
   const [deadlineDays, setDeadlineDays] = useState(14);
 
+  // Progress keyed by yt_video_id
+  const [completedVideos, setCompletedVideos] = useState<
+    Record<string, boolean>
+  >({});
+  const [expandedDays, setExpandedDays] = useState<Record<number, boolean>>({});
+
+  // Map: yt_video_id -> db uuid (populated after schedule generation for logged-in users)
+  const [videoDbIdMap, setVideoDbIdMap] = useState<Record<string, string>>({});
+
   // Derived
-  const playlistId = extractPlaylistId(url);
   const totalCompleted = Object.values(completedVideos).filter(Boolean).length;
   const totalVideos = schedule?.totalVideos ?? 0;
   const progressPct =
     totalVideos > 0 ? Math.round((totalCompleted / totalVideos) * 100) : 0;
+
+  // ─── Auth ─────────────────────────────────────────────────────────────────
+  useEffect(() => {
+    supabase.auth.getUser().then(({ data }) => setUser(data.user));
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null);
+    });
+    return () => subscription.unsubscribe();
+  }, []);
 
   function extractPlaylistId(url: string): string | null {
     const match = url.match(/[?&]list=([^&]+)/);
     return match ? match[1] : null;
   }
 
+  function requireAuth(message: string): boolean {
+    if (!user) {
+      setAuthMessage(message);
+      setShowAuthModal(true);
+      return true;
+    }
+    return false;
+  }
+
+  // ─── Fetch playlist ───────────────────────────────────────────────────────
   const handleFetch = async () => {
+    const playlistId = extractPlaylistId(url);
     if (!playlistId) {
       setError('Invalid URL — make sure it contains a playlist ID.');
       return;
@@ -41,6 +80,7 @@ export default function Home() {
     setError(null);
     setSchedule(null);
     setCompletedVideos({});
+    setVideoDbIdMap({});
 
     try {
       const res = await fetch('/api/playlist', {
@@ -52,6 +92,7 @@ export default function Home() {
       if (!res.ok || data.error)
         throw new Error(data.error ?? 'Failed to fetch playlist.');
       setVideos(data.videos);
+      setPlaylistDbId(data.playlistDbId ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unexpected error.');
     } finally {
@@ -59,6 +100,7 @@ export default function Home() {
     }
   };
 
+  // ─── Generate schedule ────────────────────────────────────────────────────
   const handleGenerate = () => {
     if (!videos.length) return;
     const options: ScheduleOptions =
@@ -67,96 +109,172 @@ export default function Home() {
         : { mode, deadlineDays };
     const generated = generateSchedule(videos, options);
     setSchedule(generated);
-    // Expand day 1 by default
     setExpandedDays({ 1: true });
+  };
+
+  // ─── Load progress + video DB ID map ──────────────────────────────────────
+  useEffect(() => {
+    if (!schedule || !user || !playlistDbId) return;
+
     // Load saved progress
-    loadProgress();
-  };
+    fetch(`/api/progress?playlistDbId=${playlistDbId}`)
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.progress) {
+          // progress is keyed by video DB uuid — remap to yt_video_id for UI
+          // We'll populate this after getting the videoDbIdMap
+        }
+      })
+      .catch(() => {});
 
-  const loadProgress = async () => {
-    if (!playlistId) return;
-    try {
-      const res = await fetch(`/api/progress?playlistId=${playlistId}`);
-      const data = await res.json();
-      setCompletedVideos(data.progress ?? {});
-    } catch {
-      // non-critical — silently ignore
-    }
-  };
+    // Build yt_video_id -> db uuid map
+    supabase
+      .from('videos')
+      .select('id, yt_video_id')
+      .eq('playlist_id', playlistDbId)
+      .then(({ data }) => {
+        if (!data) return;
+        const map: Record<string, string> = {};
+        data.forEach((v) => {
+          map[v.yt_video_id] = v.id;
+        });
+        setVideoDbIdMap(map);
 
-  const toggleVideo = async (videoId: string, current: boolean) => {
+        // Now load progress, remap from db uuid -> yt_video_id
+        fetch(`/api/progress?playlistDbId=${playlistDbId}`)
+          .then((r) => r.json())
+          .then((progressData) => {
+            if (!progressData.progress) return;
+            const remapped: Record<string, boolean> = {};
+            const reverseMap = Object.fromEntries(
+              data.map((v) => [v.id, v.yt_video_id]),
+            );
+            Object.entries(progressData.progress).forEach(([dbId, val]) => {
+              const ytId = reverseMap[dbId];
+              if (ytId) remapped[ytId] = val as boolean;
+            });
+            setCompletedVideos(remapped);
+          })
+          .catch(() => {});
+      });
+  }, [schedule, user, playlistDbId]);
+
+  // ─── Toggle complete ──────────────────────────────────────────────────────
+  const toggleVideo = async (ytVideoId: string, current: boolean) => {
+    if (requireAuth('Sign in to save your progress across devices.')) return;
+
     const next = !current;
-    setCompletedVideos((prev) => ({ ...prev, [videoId]: next }));
+    setCompletedVideos((prev) => ({ ...prev, [ytVideoId]: next }));
+
+    const videoDbId = videoDbIdMap[ytVideoId];
+    if (!videoDbId) return;
+
     try {
-      await fetch('/api/progress', {
+      const res = await fetch('/api/progress', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ playlistId, videoId, completed: next }),
+        body: JSON.stringify({ videoDbId, completed: next }),
       });
+      if (!res.ok) throw new Error();
     } catch {
-      // rollback on failure
-      setCompletedVideos((prev) => ({ ...prev, [videoId]: current }));
+      setCompletedVideos((prev) => ({ ...prev, [ytVideoId]: current }));
     }
   };
 
-  const toggleDay = (dayNumber: number) => {
-    setExpandedDays((prev) => ({ ...prev, [dayNumber]: !prev[dayNumber] }));
+  const toggleDay = (n: number) =>
+    setExpandedDays((prev) => ({ ...prev, [n]: !prev[n] }));
+
+  const handleSignOut = async () => {
+    await supabase.auth.signOut();
+    setCompletedVideos({});
   };
 
+  const handleReset = () => {
+    setSchedule(null);
+    setVideos([]);
+    setUrl('');
+    setCompletedVideos({});
+    setPlaylistDbId(null);
+    setVideoDbIdMap({});
+  };
+
+  // ─── Render ───────────────────────────────────────────────────────────────
   return (
-    <div style={styles.page}>
-      <div style={styles.container}>
+    <div style={s.page}>
+      <div style={s.container}>
         {/* Header */}
-        <div style={styles.header}>
-          <div style={styles.logo}>📺</div>
-          <h1 style={styles.title}>CourseTube</h1>
-          <p style={styles.subtitle}>
-            Turn any YouTube playlist into a study plan
-          </p>
+        <div style={s.headerWrap}>
+          <div>
+            <div style={s.logo}>📺</div>
+            <h1 style={s.title}>CourseTube</h1>
+            <p style={s.subtitle}>
+              Turn any YouTube playlist into a study plan
+            </p>
+          </div>
+          <div>
+            {user ? (
+              <div style={s.userRow}>
+                {user.user_metadata?.avatar_url && (
+                  <img
+                    src={user.user_metadata.avatar_url}
+                    alt=''
+                    style={s.avatar}
+                  />
+                )}
+                <button style={s.signOutBtn} onClick={handleSignOut}>
+                  Sign out
+                </button>
+              </div>
+            ) : (
+              <button
+                style={s.signInBtn}
+                onClick={() => setShowAuthModal(true)}
+              >
+                Sign in
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Step 1 — Paste URL */}
-        <section style={styles.card}>
-          <label style={styles.label}>① Paste a YouTube Playlist URL</label>
-          <div style={styles.row}>
+        {/* Step 1 */}
+        <section style={s.card}>
+          <label style={s.label}>① Paste a YouTube Playlist URL</label>
+          <div style={s.row}>
             <input
               type='text'
               placeholder='https://www.youtube.com/playlist?list=...'
               value={url}
               onChange={(e) => setUrl(e.target.value)}
-              style={styles.input}
+              onKeyDown={(e) => e.key === 'Enter' && handleFetch()}
+              style={s.input}
             />
             <button
               onClick={handleFetch}
               disabled={loading || !url}
-              style={{
-                ...styles.button,
-                ...(loading || !url ? styles.buttonDisabled : {}),
-              }}
+              style={{ ...s.btn, ...(loading || !url ? s.btnDisabled : {}) }}
             >
               {loading ? '...' : 'Fetch'}
             </button>
           </div>
-          {error && <p style={styles.error}>{error}</p>}
+          {error && <p style={s.error}>{error}</p>}
           {videos.length > 0 && (
-            <p style={styles.meta}>
+            <p style={s.metaGreen}>
               ✅ {videos.length} videos ·{' '}
-              {formatMinutes(videos.reduce((s, v) => s + v.duration, 0))} total
+              {formatMinutes(videos.reduce((a, v) => a + v.duration, 0))} total
             </p>
           )}
         </section>
 
-        {/* Step 2 — Schedule options */}
+        {/* Step 2 */}
         {videos.length > 0 && !schedule && (
-          <section style={styles.card}>
-            <label style={styles.label}>② How do you want to study?</label>
-
-            <div style={styles.toggleRow}>
+          <section style={s.card}>
+            <label style={s.label}>② How do you want to study?</label>
+            <div style={s.toggleRow}>
               <button
                 onClick={() => setMode('minutesPerDay')}
                 style={{
-                  ...styles.toggleBtn,
-                  ...(mode === 'minutesPerDay' ? styles.toggleBtnActive : {}),
+                  ...s.toggleBtn,
+                  ...(mode === 'minutesPerDay' ? s.toggleActive : {}),
                 }}
               >
                 ⏱ Minutes per day
@@ -164,43 +282,39 @@ export default function Home() {
               <button
                 onClick={() => setMode('deadline')}
                 style={{
-                  ...styles.toggleBtn,
-                  ...(mode === 'deadline' ? styles.toggleBtnActive : {}),
+                  ...s.toggleBtn,
+                  ...(mode === 'deadline' ? s.toggleActive : {}),
                 }}
               >
                 📅 Finish by deadline
               </button>
             </div>
-
             {mode === 'minutesPerDay' ? (
-              <div style={styles.inputGroup}>
-                <label style={styles.inputLabel}>Minutes per day</label>
+              <div style={s.inputGroup}>
+                <label style={s.inputLabel}>Minutes per day</label>
                 <input
                   type='number'
                   min={5}
                   max={480}
                   value={minutesPerDay}
                   onChange={(e) => setMinutesPerDay(Number(e.target.value))}
-                  style={{ ...styles.input, width: 120 }}
+                  style={{ ...s.input, width: 120 }}
                 />
               </div>
             ) : (
-              <div style={styles.inputGroup}>
-                <label style={styles.inputLabel}>
-                  Number of days to finish
-                </label>
+              <div style={s.inputGroup}>
+                <label style={s.inputLabel}>Number of days to finish</label>
                 <input
                   type='number'
                   min={1}
                   max={365}
                   value={deadlineDays}
                   onChange={(e) => setDeadlineDays(Number(e.target.value))}
-                  style={{ ...styles.input, width: 120 }}
+                  style={{ ...s.input, width: 120 }}
                 />
               </div>
             )}
-
-            <button onClick={handleGenerate} style={styles.generateBtn}>
+            <button onClick={handleGenerate} style={s.generateBtn}>
               Generate Schedule →
             </button>
           </section>
@@ -209,92 +323,107 @@ export default function Home() {
         {/* Step 3 — Schedule */}
         {schedule && (
           <section>
-            {/* Progress bar */}
-            <div style={styles.progressCard}>
-              <div style={styles.progressHeader}>
-                <span style={styles.progressLabel}>Your Progress</span>
-                <span style={styles.progressCount}>
+            <div style={s.progressCard}>
+              <div style={s.progressHeader}>
+                <span style={s.progressLabel}>Your Progress</span>
+                <span style={s.progressCount}>
                   {totalCompleted} / {totalVideos} videos
                 </span>
               </div>
-              <div style={styles.progressTrack}>
-                <div
-                  style={{ ...styles.progressFill, width: `${progressPct}%` }}
-                />
+              <div style={s.progressTrack}>
+                <div style={{ ...s.progressFill, width: `${progressPct}%` }} />
               </div>
-              <p style={styles.progressMeta}>
+              <p style={s.progressMeta}>
                 {schedule.days.length} days ·{' '}
                 {formatMinutes(schedule.totalMinutes)} total
+                {!user && (
+                  <>
+                    {' · '}
+                    <button
+                      style={s.nudgeBtn}
+                      onClick={() => setShowAuthModal(true)}
+                    >
+                      Sign in to save progress
+                    </button>
+                  </>
+                )}
               </p>
             </div>
 
-            {/* Days */}
             {schedule.days.map((day) => {
+              const dayDone = day.videos.every(
+                (sv) => completedVideos[sv.video.videoId],
+              );
+              const isOpen = !!expandedDays[day.dayNumber];
               const dayCompleted = day.videos.filter(
                 (sv) => completedVideos[sv.video.videoId],
               ).length;
-              const dayDone = dayCompleted === day.videos.length;
-              const isOpen = !!expandedDays[day.dayNumber];
 
               return (
-                <div key={day.dayNumber} style={styles.dayCard}>
+                <div key={day.dayNumber} style={s.dayCard}>
                   <button
-                    style={styles.dayHeader}
+                    style={s.dayHeader}
                     onClick={() => toggleDay(day.dayNumber)}
                   >
-                    <div style={styles.dayLeft}>
+                    <div style={s.dayLeft}>
                       <span
                         style={{
-                          ...styles.dayBadge,
-                          ...(dayDone ? styles.dayBadgeDone : {}),
+                          ...s.dayBadge,
+                          ...(dayDone ? s.dayBadgeDone : {}),
                         }}
                       >
                         {dayDone ? '✓' : `Day ${day.dayNumber}`}
                       </span>
-                      <span style={styles.dayMeta}>
+                      <span style={s.dayMeta}>
                         {day.videos.length} videos ·{' '}
                         {formatMinutes(day.totalMinutes)}
+                        {dayCompleted > 0 && !dayDone && (
+                          <span style={s.dayProgress}>
+                            {' '}
+                            · {dayCompleted}/{day.videos.length} done
+                          </span>
+                        )}
                       </span>
                     </div>
-                    <span style={styles.chevron}>{isOpen ? '▲' : '▼'}</span>
+                    <span style={s.chevron}>{isOpen ? '▲' : '▼'}</span>
                   </button>
 
                   {isOpen && (
-                    <div style={styles.videoList}>
+                    <div style={s.videoList}>
                       {day.videos.map(({ video }) => {
                         const done = !!completedVideos[video.videoId];
                         return (
                           <div
                             key={video.videoId}
                             style={{
-                              ...styles.videoRow,
-                              ...(done ? styles.videoRowDone : {}),
+                              ...s.videoRow,
+                              ...(done ? s.videoRowDone : {}),
                             }}
                           >
                             <input
                               type='checkbox'
                               checked={done}
                               onChange={() => toggleVideo(video.videoId, done)}
-                              style={styles.checkbox}
+                              style={s.checkbox}
                             />
                             <img
                               src={video.thumbnail}
                               alt=''
-                              style={styles.thumbnail}
+                              style={s.thumbnail}
                             />
-                            <div style={styles.videoInfo}>
+                            <div style={s.videoInfo}>
                               <a
                                 href={`https://youtube.com/watch?v=${video.videoId}`}
                                 target='_blank'
                                 rel='noopener noreferrer'
                                 style={{
-                                  ...styles.videoTitle,
-                                  ...(done ? styles.videoTitleDone : {}),
+                                  ...s.videoTitle,
+                                  ...(done ? s.videoTitleDone : {}),
                                 }}
                               >
                                 {video.title}
                               </a>
-                              <span style={styles.videoDuration}>
+                              <span style={s.videoDuration}>
                                 {formatMinutes(video.duration)}
                               </span>
                             </div>
@@ -307,28 +436,27 @@ export default function Home() {
               );
             })}
 
-            {/* Reset */}
-            <button
-              onClick={() => {
-                setSchedule(null);
-                setVideos([]);
-                setUrl('');
-                setCompletedVideos({});
-              }}
-              style={styles.resetBtn}
-            >
+            <button onClick={handleReset} style={s.resetBtn}>
               ← Start over
             </button>
           </section>
         )}
       </div>
+
+      {showAuthModal && (
+        <AuthModal
+          message={authMessage}
+          onClose={() => {
+            setShowAuthModal(false);
+            setAuthMessage(undefined);
+          }}
+        />
+      )}
     </div>
   );
 }
 
-// ─── Styles ────────────────────────────────────────────────────────────────────
-
-const styles: Record<string, React.CSSProperties> = {
+const s: Record<string, React.CSSProperties> = {
   page: {
     minHeight: '100vh',
     backgroundColor: '#0f0f0f',
@@ -336,28 +464,37 @@ const styles: Record<string, React.CSSProperties> = {
     fontFamily: "'DM Sans', sans-serif",
     padding: '40px 16px',
   },
-  container: {
-    maxWidth: 680,
-    margin: '0 auto',
-  },
-  header: {
-    textAlign: 'center',
+  container: { maxWidth: 680, margin: '0 auto' },
+  headerWrap: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
     marginBottom: 40,
   },
-  logo: {
-    fontSize: 48,
-    marginBottom: 8,
-  },
-  title: {
-    fontSize: 36,
-    fontWeight: 700,
-    margin: 0,
-    letterSpacing: '-1px',
-  },
-  subtitle: {
+  logo: { fontSize: 48, marginBottom: 8 },
+  title: { fontSize: 36, fontWeight: 700, margin: 0, letterSpacing: '-1px' },
+  subtitle: { color: '#888', margin: '8px 0 0', fontSize: 15 },
+  userRow: { display: 'flex', alignItems: 'center', gap: 10, marginTop: 8 },
+  avatar: { width: 32, height: 32, borderRadius: '50%' },
+  signOutBtn: {
+    background: 'none',
+    border: '1px solid #333',
     color: '#888',
-    margin: '8px 0 0',
-    fontSize: 15,
+    borderRadius: 6,
+    padding: '6px 12px',
+    cursor: 'pointer',
+    fontSize: 13,
+  },
+  signInBtn: {
+    backgroundColor: '#ff4444',
+    color: '#fff',
+    border: 'none',
+    borderRadius: 8,
+    padding: '8px 16px',
+    fontWeight: 600,
+    cursor: 'pointer',
+    fontSize: 14,
+    marginTop: 8,
   },
   card: {
     backgroundColor: '#1a1a1a',
@@ -366,16 +503,8 @@ const styles: Record<string, React.CSSProperties> = {
     padding: 24,
     marginBottom: 16,
   },
-  label: {
-    display: 'block',
-    fontWeight: 600,
-    marginBottom: 14,
-    fontSize: 15,
-  },
-  row: {
-    display: 'flex',
-    gap: 10,
-  },
+  label: { display: 'block', fontWeight: 600, marginBottom: 14, fontSize: 15 },
+  row: { display: 'flex', gap: 10 },
   input: {
     flex: 1,
     backgroundColor: '#111',
@@ -386,7 +515,7 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 14,
     outline: 'none',
   },
-  button: {
+  btn: {
     backgroundColor: '#ff4444',
     color: '#fff',
     border: 'none',
@@ -397,27 +526,14 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 14,
     whiteSpace: 'nowrap',
   },
-  buttonDisabled: {
+  btnDisabled: {
     backgroundColor: '#333',
     color: '#666',
     cursor: 'not-allowed',
   },
-  error: {
-    color: '#ff6b6b',
-    fontSize: 13,
-    marginTop: 8,
-  },
-  meta: {
-    color: '#4caf50',
-    fontSize: 13,
-    marginTop: 12,
-    margin: '10px 0 0',
-  },
-  toggleRow: {
-    display: 'flex',
-    gap: 10,
-    marginBottom: 18,
-  },
+  error: { color: '#ff6b6b', fontSize: 13, marginTop: 8 },
+  metaGreen: { color: '#4caf50', fontSize: 13, margin: '10px 0 0' },
+  toggleRow: { display: 'flex', gap: 10, marginBottom: 18 },
   toggleBtn: {
     flex: 1,
     backgroundColor: '#111',
@@ -429,14 +545,12 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 14,
     fontWeight: 500,
   },
-  toggleBtnActive: {
+  toggleActive: {
     backgroundColor: '#1e1e1e',
     border: '1px solid #ff4444',
     color: '#ff4444',
   },
-  inputGroup: {
-    marginBottom: 20,
-  },
+  inputGroup: { marginBottom: 20 },
   inputLabel: {
     display: 'block',
     fontSize: 13,
@@ -467,14 +581,8 @@ const styles: Record<string, React.CSSProperties> = {
     alignItems: 'center',
     marginBottom: 10,
   },
-  progressLabel: {
-    fontWeight: 600,
-    fontSize: 14,
-  },
-  progressCount: {
-    fontSize: 13,
-    color: '#888',
-  },
+  progressLabel: { fontWeight: 600, fontSize: 14 },
+  progressCount: { fontSize: 13, color: '#888' },
   progressTrack: {
     backgroundColor: '#2a2a2a',
     borderRadius: 999,
@@ -487,11 +595,15 @@ const styles: Record<string, React.CSSProperties> = {
     borderRadius: 999,
     transition: 'width 0.4s ease',
   },
-  progressMeta: {
+  progressMeta: { fontSize: 12, color: '#555', margin: '8px 0 0' },
+  nudgeBtn: {
+    background: 'none',
+    border: 'none',
+    color: '#ff4444',
+    cursor: 'pointer',
     fontSize: 12,
-    color: '#555',
-    marginTop: 8,
-    margin: '8px 0 0',
+    padding: 0,
+    textDecoration: 'underline',
   },
   dayCard: {
     backgroundColor: '#1a1a1a',
@@ -511,11 +623,7 @@ const styles: Record<string, React.CSSProperties> = {
     cursor: 'pointer',
     color: '#f0f0f0',
   },
-  dayLeft: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: 12,
-  },
+  dayLeft: { display: 'flex', alignItems: 'center', gap: 12 },
   dayBadge: {
     backgroundColor: '#2a2a2a',
     borderRadius: 6,
@@ -524,32 +632,18 @@ const styles: Record<string, React.CSSProperties> = {
     fontWeight: 700,
     color: '#aaa',
   },
-  dayBadgeDone: {
-    backgroundColor: '#1a3a1a',
-    color: '#4caf50',
-  },
-  dayMeta: {
-    fontSize: 13,
-    color: '#666',
-  },
-  chevron: {
-    fontSize: 10,
-    color: '#555',
-  },
-  videoList: {
-    borderTop: '1px solid #2a2a2a',
-    padding: '8px 0',
-  },
+  dayBadgeDone: { backgroundColor: '#1a3a1a', color: '#4caf50' },
+  dayMeta: { fontSize: 13, color: '#666' },
+  dayProgress: { color: '#ff9800' },
+  chevron: { fontSize: 10, color: '#555' },
+  videoList: { borderTop: '1px solid #2a2a2a', padding: '8px 0' },
   videoRow: {
     display: 'flex',
     alignItems: 'center',
     gap: 12,
     padding: '8px 18px',
-    transition: 'background 0.15s',
   },
-  videoRowDone: {
-    opacity: 0.45,
-  },
+  videoRowDone: { opacity: 0.45 },
   checkbox: {
     width: 16,
     height: 16,
@@ -564,10 +658,7 @@ const styles: Record<string, React.CSSProperties> = {
     objectFit: 'cover',
     flexShrink: 0,
   },
-  videoInfo: {
-    flex: 1,
-    minWidth: 0,
-  },
+  videoInfo: { flex: 1, minWidth: 0 },
   videoTitle: {
     display: 'block',
     fontSize: 13,
@@ -578,14 +669,8 @@ const styles: Record<string, React.CSSProperties> = {
     textOverflow: 'ellipsis',
     marginBottom: 2,
   },
-  videoTitleDone: {
-    textDecoration: 'line-through',
-    color: '#555',
-  },
-  videoDuration: {
-    fontSize: 11,
-    color: '#555',
-  },
+  videoTitleDone: { textDecoration: 'line-through', color: '#555' },
+  videoDuration: { fontSize: 11, color: '#555' },
   resetBtn: {
     background: 'none',
     border: '1px solid #333',
